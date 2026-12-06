@@ -154,6 +154,7 @@ pub struct AsyncAdapterStream {
     // there is no contention.
     bytes_out: Mutex<HeapCons<u8>>,
     can_seek: bool,
+    position: u64,
     // Note: these are Atomic just to work around the need for
     // check_messages to take &self rather than &mut.
     finalised: AtomicBool,
@@ -186,6 +187,7 @@ impl AsyncAdapterStream {
         let stream = AsyncAdapterStream {
             bytes_out,
             can_seek,
+            position: 0,
             finalised: false.into(),
             bytes_known_present: false.into(),
             req_tx,
@@ -254,6 +256,7 @@ impl Read for AsyncAdapterStream {
             match rb.read(buf) {
                 Ok(n) => {
                     self.notify_tx.notify_one();
+                    self.position += n as u64;
                     return Ok(n);
                 },
                 Err(e) if e.kind() == IoErrorKind::WouldBlock => {
@@ -285,6 +288,17 @@ impl Seek for AsyncAdapterStream {
 
         self.check_dropped()?;
 
+        let pos = match pos {
+            SeekFrom::Current(delta) =>
+                SeekFrom::Start(self.position.checked_add_signed(delta).ok_or_else(|| {
+                    IoError::new(
+                        IoErrorKind::InvalidInput,
+                        "Invalid seek to a negative or overflowing position.",
+                    )
+                })?),
+            pos => pos,
+        };
+
         _ = self.req_tx.send(AdapterRequest::Seek(pos));
 
         // wait for async to tell us that it has stopped writing,
@@ -302,11 +316,17 @@ impl Seek for AsyncAdapterStream {
 
         _ = self.req_tx.send(AdapterRequest::SeekCleared);
 
-        match self.handle_messages(Operation::Seek) {
+        let res = match self.handle_messages(Operation::Seek) {
             Some(AdapterResponse::SeekResult(a)) => a,
             None => self.check_dropped().map(|()| unreachable!()),
             _ => unreachable!(),
+        };
+
+        if let Ok(pos) = &res {
+            self.position = *pos;
         }
+
+        res
     }
 }
 
